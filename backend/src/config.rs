@@ -41,8 +41,21 @@ pub struct WorkerConfig {
     pub lease_seconds: i64,
     pub defer_seconds: i64,
     pub retry_delay_seconds: i64,
-    pub recovery_batch_size: i64,
+
     pub rpc_timeout: Duration,
+
+    /*
+     * Delay after a worker-runtime infrastructure error.
+     * delays the worker process itself.
+     */
+    pub error_backoff: Duration,
+
+    /*
+     * How frequently this worker checks for running jobs whose logical
+     * leases have expired.
+     */
+    pub recovery_interval: Duration,
+    pub recovery_batch_size: i64,
 }
 
 /*
@@ -117,12 +130,25 @@ impl WorkerConfig {
         let retry_delay_seconds = positive_u32_from_env("WORKER_RETRY_DELAY_SECONDS", "5")?;
 
         /*
+         * Expired leases are recovered periodically rather than before every
+         * claimed job.
+         */
+        let recovery_interval_seconds =
+            positive_u32_from_env("WORKER_RECOVERY_INTERVAL_SECONDS", "30")?;
+
+        /*
          * Lease recovery is bounded so one cycle does not lock an
          * unbounded number of expired jobs.
          */
         let recovery_batch_size = positive_u32_from_env("WORKER_RECOVERY_BATCH_SIZE", "100")?;
 
         let rpc_timeout_seconds = positive_u32_from_env("SOLANA_RPC_TIMEOUT_SECONDS", "10")?;
+
+        /*
+         * Runtime infrastructure errors use their own backoff so a temporary
+         * PostgreSQL or coordination failure does not create a hot retry loop.
+         */
+        let error_backoff_ms = positive_u32_from_env("WORKER_ERROR_BACKOFF_MS", "2000")?;
 
         Ok(Self {
             database_url: shared.database_url,
@@ -137,6 +163,8 @@ impl WorkerConfig {
             defer_seconds: i64::from(defer_seconds),
             retry_delay_seconds: i64::from(retry_delay_seconds),
             recovery_batch_size: i64::from(recovery_batch_size),
+            recovery_interval: Duration::from_secs(u64::from(recovery_interval_seconds)),
+            error_backoff: Duration::from_millis(u64::from(error_backoff_ms)),
             rpc_timeout: Duration::from_secs(u64::from(rpc_timeout_seconds)),
         })
     }

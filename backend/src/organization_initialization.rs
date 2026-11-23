@@ -16,7 +16,7 @@ use crate::{
     auth::AuthenticatedWallet,
     domain::{
         INITIALIZE_ORGANIZATION_INSTRUCTION, LifecycleStatus, RECONCILE_TRANSACTION_SUBMISSION_JOB,
-        ROLE_OWNER, ReportSubmissionStatus,
+        RECONCILE_TRANSACTION_SUBMISSION_MAX_ATTEMPTS, ROLE_OWNER, ReportSubmissionStatus,
     },
     error::AppError,
 };
@@ -533,14 +533,16 @@ async fn enqueue_reconciliation_job(
             submission_id,
             job_type,
             payload,
-            idempotency_key
+            idempotency_key,
+            max_attempts
         )
         VALUES (
             $1,
             $2,
             $3,
             $4,
-            $5
+            $5,
+            $6
         )
         "#,
         organization_id,
@@ -548,6 +550,7 @@ async fn enqueue_reconciliation_job(
         RECONCILE_TRANSACTION_SUBMISSION_JOB,
         payload,
         job_idempotency_key,
+        RECONCILE_TRANSACTION_SUBMISSION_MAX_ATTEMPTS,
     )
     .execute(connection)
     .await?;

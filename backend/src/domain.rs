@@ -78,3 +78,13 @@ pub const ASSIGNABLE_MEMBER_ROLES: i32 =
 
 pub const INITIALIZE_ORGANIZATION_INSTRUCTION: &str = "initialize_organization";
 pub const RECONCILE_TRANSACTION_SUBMISSION_JOB: &str = "reconcile_transaction_submission";
+
+/*
+ * Temporary polling budget for transaction reconciliation.
+ *
+ * A future queue revision should separate monotonic lease generations
+ * from genuine processing-failure attempts. Until then, this larger
+ * budget allows normal Solana status polling sufficient time to reach a
+ * terminal outcome.
+ */
+pub const RECONCILE_TRANSACTION_SUBMISSION_MAX_ATTEMPTS: i32 = 30;

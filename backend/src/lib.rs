@@ -17,6 +17,8 @@ pub mod reconciliation_worker;
 pub mod solana_rpc;
 pub mod transaction_validation;
 
+pub mod worker_runtime;
+
 pub use domain::TransactionSubmissionStatus;
 
 pub use config::{Config, WorkerConfig};

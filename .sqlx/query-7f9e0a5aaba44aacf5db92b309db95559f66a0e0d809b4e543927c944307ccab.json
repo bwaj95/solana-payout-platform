@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO jobs (\n            organization_id,\n            submission_id,\n            job_type,\n            payload,\n            idempotency_key,\n            max_attempts\n        )\n        VALUES (\n            $1,\n            $2,\n            $3,\n            $4,\n            $5,\n            $6\n        )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Numeric",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f9e0a5aaba44aacf5db92b309db95559f66a0e0d809b4e543927c944307ccab"
+}
