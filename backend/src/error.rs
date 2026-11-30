@@ -67,6 +67,9 @@ pub enum AppError {
 
     #[error("transaction signature was already recorded")]
     TransactionSignatureAlreadyRecorded,
+
+    #[error("invalid organization pagination parameters")]
+    InvalidOrganizationPagination,
 }
 
 #[derive(Serialize)]
@@ -205,6 +208,12 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "transaction_signature_already_recorded",
                 "The transaction signature was already recorded by another submission.",
+            ),
+
+            Self::InvalidOrganizationPagination => (
+                StatusCode::BAD_REQUEST,
+                "invalid_organization_pagination",
+                "Use limit between 1 and 100 and an optional afterOrganizationId containing a valid unsigned 64-bit integer.",
             ),
         };
 

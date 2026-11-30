@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            o.organization_id,\n            o.name,\n            o.status,\n            o.created_at,\n            o.updated_at\n        FROM organizations AS o\n        WHERE o.organization_id > COALESCE($8::NUMERIC, -1::NUMERIC)\n        AND EXISTS (\n            SELECT 1\n            FROM organization_members AS m\n            WHERE m.organization_id = o.organization_id\n            AND (\n                    (\n                        o.status IN ($4, $5)\n                        AND m.lifecycle_status IN ($4, $5)\n                        AND (m.requested_roles & $7) <> 0\n                        AND m.requested_authorized_wallet = $1\n                    )\n                    OR\n                    (\n                        o.status = $6\n                        AND m.lifecycle_status = $6\n                        AND EXISTS (\n                            SELECT 1\n                            FROM member_chain_accounts as chain\n                            WHERE chain.organization_id = m.organization_id\n                            AND chain.member_id = m.member_id\n                            AND chain.cluster = $2\n                            AND chain.program_id = $3\n                            AND chain.authorized_wallet = $1\n                            AND chain.active = TRUE\n                            AND chain.observed_commitment = 'finalized'\n                        )\n                    )\n            )\n        )\n        ORDER BY o.organization_id\n        LIMIT $9\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organization_id",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 4,
+        "name": "updated_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Numeric",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e14228da6eefe9c844e25b8ef614aac67250429501df13a7b088fab7317f33eb"
+}

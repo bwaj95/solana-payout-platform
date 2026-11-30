@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            cluster,\n            program_id,\n            organization_pda,\n            creator_wallet,\n            owner_member_pda,\n            paused,\n            bump,\n            observed_slot,\n            observed_commitment,\n            first_observed_at,\n            last_synced_at\n        FROM organization_chain_accounts\n        WHERE organization_id = $1\n        ORDER BY cluster, program_id\n        ",
+  "query": "\n        SELECT\n            cluster,\n            program_id,\n            organization_pda,\n            creator_wallet,\n            owner_member_pda,\n            paused,\n            bump,\n            observed_slot,\n            observed_commitment,\n            first_observed_at,\n            last_synced_at\n        FROM organization_chain_accounts\n        WHERE organization_id = $1\n            AND cluster = $2\n            AND program_id = $3\n        ",
   "describe": {
     "columns": [
       {
@@ -61,7 +61,9 @@
     ],
     "parameters": {
       "Left": [
-        "Numeric"
+        "Numeric",
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -78,5 +80,5 @@
       false
     ]
   },
-  "hash": "7f0ba6e66d8738aa2f1359faa7ec694a12d8ef823ddd21df359b6e1b313aa292"
+  "hash": "8d2e07684f39e5ff2880c56cab38079b4f44772a946ce9d699e2e66b18fedb88"
 }

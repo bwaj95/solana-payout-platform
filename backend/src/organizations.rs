@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
     routing::get,
 };
@@ -12,9 +12,12 @@ use sqlx::{PgConnection, PgPool};
 use crate::{
     AppState,
     auth::AuthenticatedWallet,
-    domain::{INITIAL_OWNER_ROLES, LifecycleStatus},
+    domain::{INITIAL_OWNER_ROLES, LifecycleStatus, ROLE_OWNER},
     error::AppError,
 };
+
+const DEFAULT_ORGANIZATION_PAGE_SIZE: u32 = 20;
+const MAX_ORGANIZATION_PAGE_SIZE: u32 = 100;
 
 #[derive(Debug)]
 pub struct OrganizationRow {
@@ -33,6 +36,20 @@ pub struct OrganizationResponse {
     status: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListOrganizationsQuery {
+    limit: Option<u32>,
+    cursor: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationsListResponse {
+    organizations: Vec<OrganizationResponse>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -111,7 +128,7 @@ impl From<OrganizationChainAccountRow> for OrganizationChainAccountResponse {
 #[serde(rename_all = "camelCase")]
 pub struct OrganizationDetailResponse {
     organization: OrganizationResponse,
-    chain_accounts: Vec<OrganizationChainAccountResponse>,
+    chain_account: Option<OrganizationChainAccountResponse>,
 }
 
 #[derive(Debug)]
@@ -178,13 +195,55 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn list_organizations(
+    authenticated_wallet: AuthenticatedWallet,
     State(state): State<AppState>,
-) -> Result<Json<Vec<OrganizationResponse>>, AppError> {
-    let rows = fetch_organizations(&state.db).await?;
+    query: Result<Query<ListOrganizationsQuery>, QueryRejection>,
+) -> Result<Json<OrganizationsListResponse>, AppError> {
+    let Query(query) = query.map_err(|_| AppError::InvalidOrganizationPagination)?;
+    let limit = query.limit.unwrap_or(DEFAULT_ORGANIZATION_PAGE_SIZE);
+
+    if !(1..=MAX_ORGANIZATION_PAGE_SIZE).contains(&limit) {
+        return Err(AppError::InvalidOrganizationPagination);
+    }
+
+    let page_size = limit as usize;
+
+    /*
+     * Fetch one extra authorized organization.
+     *
+     * Example:
+     * - Client requests 20.
+     * - Database returns at most 21.
+     * - If 21 exist, another page exists.
+     */
+    let fetch_limit = i64::from(limit) + 1;
+
+    let mut rows = list_visible_organizations(
+        &state.db,
+        &authenticated_wallet.wallet_address,
+        &state.solana.cluster,
+        &state.solana.program_id,
+        query.cursor,
+        fetch_limit,
+    )
+    .await?;
+
+    let has_more = rows.len() > page_size;
+
+    rows.truncate(page_size);
+
+    let next_cursor = if has_more {
+        rows.last().map(|row| row.organization_id.to_string())
+    } else {
+        None
+    };
 
     let organizations = rows.into_iter().map(OrganizationResponse::from).collect();
 
-    Ok(Json(organizations))
+    Ok(Json(OrganizationsListResponse {
+        organizations,
+        next_cursor,
+    }))
 }
 
 async fn create_organization(
@@ -246,42 +305,121 @@ async fn create_organization(
 }
 
 async fn get_organization(
+    authenticated_wallet: AuthenticatedWallet,
     State(state): State<AppState>,
     Path(organization_id): Path<u64>,
 ) -> Result<Json<OrganizationDetailResponse>, AppError> {
-    let organization = fetch_organization(&state.db, organization_id)
-        .await?
-        .ok_or(AppError::OrganizationNotFound)?;
+    /*
+     * Fetch the organization only if this wallet may read it.
+     *
+     * A nonexistent organization and an inaccessible organization both
+     * produce None. We intentionally return the same 404 response.
+     */
+    let organization = fetch_organization(
+        &state.db,
+        organization_id,
+        &authenticated_wallet.wallet_address,
+        &state.solana.cluster,
+        &state.solana.program_id,
+    )
+    .await?
+    .ok_or(AppError::OrganizationNotFound)?;
 
-    let chain_accounts = fetch_organization_chain_accounts(&state.db, organization_id).await?;
-
-    let chain_accounts_response = chain_accounts
-        .into_iter()
-        .map(OrganizationChainAccountResponse::from)
-        .collect();
+    let chain_account = fetch_organization_chain_accounts(
+        &state.db,
+        organization_id,
+        &state.solana.cluster,
+        &state.solana.program_id,
+    )
+    .await?
+    .map(OrganizationChainAccountResponse::from);
 
     let response = OrganizationDetailResponse {
         organization: OrganizationResponse::from(organization),
-        chain_accounts: chain_accounts_response,
+        chain_account,
     };
 
     Ok(Json(response))
 }
 
 // Database Functions
-async fn fetch_organizations(pool: &PgPool) -> Result<Vec<OrganizationRow>, sqlx::Error> {
+
+async fn list_visible_organizations(
+    pool: &PgPool,
+    wallet_address: &str,
+    cluster: &str,
+    program_id: &str,
+    cursor: Option<u64>,
+    fetch_limit: i64,
+) -> Result<Vec<OrganizationRow>, sqlx::Error> {
+    let cursor = cursor.map(BigDecimal::from);
+
+    /*
+     * There are two ways to qualify:
+     *
+     * 1. Bootstrap access:
+     *    The organization and owner member are draft/provisioning,
+     *    and the authenticated wallet owns that application owner record.
+     *
+     * 2. Active membership:
+     *    The organization and application member are active, and a finalized
+     *    projection identifies this wallet as an active on-chain member.
+     *
+     * This only reads PostgreSQL. It does not contact Solana.
+     */
+
     sqlx::query_as!(
         OrganizationRow,
         r#"
         SELECT
-            organization_id,
-            name,
-            status,
-            created_at,
-            updated_at
-        FROM organizations
-        ORDER BY organization_id
+            o.organization_id,
+            o.name,
+            o.status,
+            o.created_at,
+            o.updated_at
+        FROM organizations AS o
+        WHERE o.organization_id > COALESCE($8::NUMERIC, -1::NUMERIC)
+        AND EXISTS (
+            SELECT 1
+            FROM organization_members AS m
+            WHERE m.organization_id = o.organization_id
+            AND (
+                    (
+                        o.status IN ($4, $5)
+                        AND m.lifecycle_status IN ($4, $5)
+                        AND (m.requested_roles & $7) <> 0
+                        AND m.requested_authorized_wallet = $1
+                    )
+                    OR
+                    (
+                        o.status = $6
+                        AND m.lifecycle_status = $6
+                        AND EXISTS (
+                            SELECT 1
+                            FROM member_chain_accounts as chain
+                            WHERE chain.organization_id = m.organization_id
+                            AND chain.member_id = m.member_id
+                            AND chain.cluster = $2
+                            AND chain.program_id = $3
+                            AND chain.authorized_wallet = $1
+                            AND chain.active = TRUE
+                            AND chain.observed_commitment = 'finalized'
+                        )
+                    )
+            )
+        )
+        ORDER BY o.organization_id
+        LIMIT $9
         "#,
+        wallet_address,
+        cluster,
+        program_id,
+        LifecycleStatus::Draft.as_str(),
+        LifecycleStatus::Provisioning.as_str(),
+        LifecycleStatus::Active.as_str(),
+        ROLE_OWNER,
+        cursor,
+        fetch_limit,
     )
     .fetch_all(pool)
     .await
@@ -319,21 +457,68 @@ async fn insert_organization(
 async fn fetch_organization(
     pool: &PgPool,
     organization_id: u64,
+    wallet_address: &str,
+    cluster: &str,
+    program_id: &str,
 ) -> Result<Option<OrganizationRow>, sqlx::Error> {
     let organization_id = BigDecimal::from(organization_id);
 
+    /*
+     * The first seven parameters have the same meaning as in the list query.
+     * Parameter eight restricts this query to exactly the requested ID.
+     *
+     * fetch_optional returns:
+     * - Some(row): the organization exists and this wallet may read it.
+     * - None: it does not exist, or this wallet may not read it.
+     */
     sqlx::query_as!(
         OrganizationRow,
         r#"
         SELECT
-            organization_id,
-            name,
-            status,
-            created_at,
-            updated_at
-        FROM organizations
-        WHERE organization_id = $1
+            o.organization_id,
+            o.name,
+            o.status,
+            o.created_at,
+            o.updated_at
+        FROM organizations AS o
+        WHERE organization_id = $8
+        AND EXISTS (
+            SELECT 1
+            FROM organization_members as m
+            WHERE m.organization_id = o.organization_id
+            AND (
+                    (
+                        o.status IN ($4, $5)
+                        AND m.lifecycle_status IN ($4, $5)
+                        AND (m.requested_roles & $7) <> 0
+                        AND m.requested_authorized_wallet = $1
+                    )
+                    OR
+                    (
+                        o.status = $6
+                        AND m.lifecycle_status = $6
+                        AND EXISTS (
+                            SELECT 1
+                            FROM member_chain_accounts as chain
+                            WHERE chain.organization_id = m.organization_id
+                            AND chain.member_id = m.member_id
+                            AND chain.cluster = $2
+                            AND chain.program_id = $3
+                            AND chain.authorized_wallet = $1
+                            AND chain.active = TRUE
+                            AND chain.observed_commitment = 'finalized'
+                        )
+                    )
+            )
+        )
         "#,
+        wallet_address,
+        cluster,
+        program_id,
+        LifecycleStatus::Draft.as_str(),
+        LifecycleStatus::Provisioning.as_str(),
+        LifecycleStatus::Active.as_str(),
+        ROLE_OWNER,
         organization_id,
     )
     .fetch_optional(pool)
@@ -343,7 +528,9 @@ async fn fetch_organization(
 async fn fetch_organization_chain_accounts(
     pool: &PgPool,
     organization_id: u64,
-) -> Result<Vec<OrganizationChainAccountRow>, sqlx::Error> {
+    cluster: &str,
+    program_id: &str,
+) -> Result<Option<OrganizationChainAccountRow>, sqlx::Error> {
     let organization_id = BigDecimal::from(organization_id);
 
     sqlx::query_as!(
@@ -363,11 +550,14 @@ async fn fetch_organization_chain_accounts(
             last_synced_at
         FROM organization_chain_accounts
         WHERE organization_id = $1
-        ORDER BY cluster, program_id
+            AND cluster = $2
+            AND program_id = $3
         "#,
         organization_id,
+        cluster,
+        program_id,
     )
-    .fetch_all(pool)
+    .fetch_optional(pool)
     .await
 }
 
