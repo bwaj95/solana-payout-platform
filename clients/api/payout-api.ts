@@ -71,7 +71,7 @@ export type OrganizationChainAccountResponse = {
 
 export type OrganizationDetailResponse = {
   organization: OrganizationResponse;
-  chainAccounts: OrganizationChainAccountResponse | null;
+  chainAccount: OrganizationChainAccountResponse | null;
 };
 
 export type InitializationSubmissionRequest = {
@@ -149,7 +149,8 @@ export class PayoutApiClient {
       headers["authorization"] = `Bearer ${request.accessToken}`;
     }
 
-    const response = await fetch(`${this.baseUrl}/${request.path}`, {
+    const path = request.path.replace(/^\/+/, "");
+    const response = await fetch(`${this.baseUrl}/${path}`, {
       method: request.method,
       headers,
       body:
@@ -265,6 +266,17 @@ export class PayoutApiClient {
       walletAddress: challenge.walletAddress,
       signature,
     });
+
+    if (session.walletAddress !== input.walletAddress) {
+      throw new Error("Authenticated session belongs to a different wallet");
+    }
+
+    if (
+      typeof session.accessToken !== "string" ||
+      session.accessToken.length === 0
+    ) {
+      throw new Error("Authentication did not return an access token");
+    }
 
     return session;
   }

@@ -143,7 +143,7 @@ pub enum SolanaRpcError {
     #[error("Solana RPC returned HTTP status {status}: {body}")]
     HttpStatus { status: u16, body: String },
 
-    #[error("failed to decode Solana RPC response")]
+    #[error("failed to decode Solana RPC response: {0}")]
     ResponseDecode(#[source] serde_json::Error),
 
     #[error("Solana RPC returned error {code}: {message}; data: {data:?}")]
@@ -236,6 +236,7 @@ struct RpcParsedTransaction {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RpcParsedMessage {
     account_keys: Vec<RpcParsedAccountKey>,
     instructions: Vec<RpcTransactionInstruction>,
@@ -1572,5 +1573,36 @@ mod tests {
             .expect_err("invalid Base64 data must be rejected");
 
         assert!(matches!(error, SolanaRpcError::AccountDataDecode(_)));
+    }
+
+    #[test]
+    fn parsed_message_accepts_rpc_camel_case_account_keys() {
+        let creator = "4k5kaSZ796EWM8hNfXuhcdVbZ2MNWonTbRmsshWDBX7b";
+
+        /*
+         * Test the actual RPC field spelling, not our internal Rust names.
+         *
+         * This tests message deserialization only. It does not claim that
+         * this minimal message is an executable initialization transaction.
+         */
+        let message: super::RpcParsedMessage = serde_json::from_value(json!({
+            "accountKeys": [
+                {
+                    "pubkey": creator,
+                    "signer": true,
+                    "writable": true,
+                    "source": "transaction"
+                }
+            ],
+            "instructions": [],
+            "recentBlockhash":
+                "11111111111111111111111111111111"
+        }))
+        .expect("RPC camelCase message fields should deserialize");
+
+        assert_eq!(message.account_keys.len(), 1);
+        assert_eq!(message.account_keys[0].pubkey, creator);
+        assert!(message.account_keys[0].signer);
+        assert!(message.instructions.is_empty());
     }
 }

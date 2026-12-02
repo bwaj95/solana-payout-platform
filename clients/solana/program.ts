@@ -4,7 +4,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import idl from "./idl/solana_payout_platform.json";
 import type { SolanaPayoutPlatform } from "./idl/solana_payout_platform";
 
-export const DEVNET_RPC_URL = "https://api.devnet.solana.com";
+export { DEVNET_RPC_URL } from "./network";
 
 export const PROGRAM_ID = new PublicKey(idl.address);
 
