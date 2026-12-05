@@ -70,6 +70,9 @@ pub enum AppError {
 
     #[error("invalid organization pagination parameters")]
     InvalidOrganizationPagination,
+
+    #[error("stored initialization data is inconsistent: {0}")]
+    InconsistentInitializationState(&'static str),
 }
 
 #[derive(Serialize)]
@@ -215,6 +218,19 @@ impl IntoResponse for AppError {
                 "invalid_organization_pagination",
                 "Use limit between 1 and 100 and an optional afterOrganizationId containing a valid unsigned 64-bit integer.",
             ),
+
+            Self::InconsistentInitializationState(reason) => {
+                tracing::error!(
+                    reason = %reason,
+                    "stored initialization data is inconsistent"
+                );
+
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "inconsistent_initialization_state",
+                    "Organization initialization details could not be read.",
+                )
+            }
         };
 
         (

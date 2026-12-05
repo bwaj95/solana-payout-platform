@@ -12,7 +12,10 @@ use sqlx::{PgConnection, PgPool};
 use crate::{
     AppState,
     auth::AuthenticatedWallet,
-    domain::{INITIAL_OWNER_ROLES, LifecycleStatus, ROLE_OWNER},
+    domain::{
+        INITIAL_OWNER_ROLES, INITIALIZE_ORGANIZATION_INSTRUCTION, LifecycleStatus,
+        RECONCILE_TRANSACTION_SUBMISSION_JOB, ROLE_OWNER,
+    },
     error::AppError,
 };
 
@@ -126,9 +129,50 @@ impl From<OrganizationChainAccountRow> for OrganizationChainAccountResponse {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LatestSubmissionResponse {
+    submission_status: String,
+    transaction_signature: String,
+
+    // None if the submission exists but its expected job is missing.
+    reconciliation_status: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializationDetailResponse {
+    owner_member_id: String, // i dont like why this owner_member_id is here
+    latest_submission: Option<LatestSubmissionResponse>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrganizationDetailResponse {
     organization: OrganizationResponse,
     chain_account: Option<OrganizationChainAccountResponse>,
+    initialization_detail: InitializationDetailResponse,
+}
+
+#[derive(Debug)]
+struct InitializationDetailRow {
+    /*
+     * The query starts from the bootstrap owner member.
+     * This exists even before any initialization submission.
+     */
+    owner_member_id: BigDecimal,
+
+    /*
+     * LEFT JOIN: no initialization attempt may exist yet.
+     * submission_id tells us whether the submission row exists.
+     */
+    submission_id: Option<i64>,
+    submission_status: Option<String>,
+    transaction_signature: Option<String>,
+
+    /*
+     * LEFT JOIN: preserve the submission if its expected job is missing.
+     */
+    reconciliation_job_id: Option<i64>,
+    reconciliation_status: Option<String>,
 }
 
 #[derive(Debug)]
@@ -309,6 +353,11 @@ async fn get_organization(
     State(state): State<AppState>,
     Path(organization_id): Path<u64>,
 ) -> Result<Json<OrganizationDetailResponse>, AppError> {
+    let mut transaction = state
+        .db
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+
     /*
      * Fetch the organization only if this wallet may read it.
      *
@@ -316,7 +365,7 @@ async fn get_organization(
      * produce None. We intentionally return the same 404 response.
      */
     let organization = fetch_organization(
-        &state.db,
+        &mut transaction,
         organization_id,
         &authenticated_wallet.wallet_address,
         &state.solana.cluster,
@@ -326,7 +375,7 @@ async fn get_organization(
     .ok_or(AppError::OrganizationNotFound)?;
 
     let chain_account = fetch_organization_chain_accounts(
-        &state.db,
+        &mut transaction,
         organization_id,
         &state.solana.cluster,
         &state.solana.program_id,
@@ -334,9 +383,79 @@ async fn get_organization(
     .await?
     .map(OrganizationChainAccountResponse::from);
 
+    // fetch initializaiton details using join query here
+    let initialization_detail_row = fetch_submission_initialization(
+        &mut transaction,
+        organization_id,
+        INITIALIZE_ORGANIZATION_INSTRUCTION,
+        &state.solana.cluster,
+        &state.solana.program_id,
+    )
+    .await?;
+
+    let owner_member_id = initialization_detail_row.owner_member_id.to_string();
+
+    /*
+     * A missing job is represented by both fields being None.
+     * An existing job must have a status.
+     */
+    let reconciliation_status = match (
+        initialization_detail_row.reconciliation_job_id,
+        initialization_detail_row.reconciliation_status,
+    ) {
+        (None, None) => None,
+
+        (Some(_), Some(status)) => Some(status),
+
+        _ => {
+            return Err(AppError::InconsistentInitializationState(
+                "reconciliation job ID and status disagree",
+            ));
+        }
+    };
+
+    /*
+     * No submission is a normal state for a draft.
+     *
+     * An existing reported submission must have its status and signature.
+     * Move those individual fields into the response, not the entire row.
+     */
+    let latest_submission = match initialization_detail_row.submission_id {
+        None => None,
+
+        Some(_) => {
+            let submission_status = initialization_detail_row.submission_status.ok_or(
+                AppError::InconsistentInitializationState("submission exists without a status"),
+            )?;
+
+            let transaction_signature = initialization_detail_row.transaction_signature.ok_or(
+                AppError::InconsistentInitializationState(
+                    "reported initialization submission has no signature",
+                ),
+            )?;
+
+            Some(LatestSubmissionResponse {
+                submission_status,
+                transaction_signature,
+                reconciliation_status,
+            })
+        }
+    };
+
+    let initialization_detail = InitializationDetailResponse {
+        owner_member_id,
+        latest_submission,
+    };
+
+    /*
+     * Explicitly finish the shared read snapshot before returning.
+     */
+    transaction.commit().await?;
+
     let response = OrganizationDetailResponse {
         organization: OrganizationResponse::from(organization),
         chain_account,
+        initialization_detail,
     };
 
     Ok(Json(response))
@@ -455,7 +574,7 @@ async fn insert_organization(
 }
 
 async fn fetch_organization(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     organization_id: u64,
     wallet_address: &str,
     cluster: &str,
@@ -521,12 +640,12 @@ async fn fetch_organization(
         ROLE_OWNER,
         organization_id,
     )
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await
 }
 
 async fn fetch_organization_chain_accounts(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     organization_id: u64,
     cluster: &str,
     program_id: &str,
@@ -557,7 +676,7 @@ async fn fetch_organization_chain_accounts(
         cluster,
         program_id,
     )
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await
 }
 
@@ -604,6 +723,60 @@ async fn insert_owner_member(
         authorized_wallet,
         INITIAL_OWNER_ROLES,
         LifecycleStatus::Draft.as_str()
+    )
+    .fetch_one(connection)
+    .await
+}
+
+async fn fetch_submission_initialization(
+    connection: &mut PgConnection,
+    organization_id: u64,
+    instruction: &str,
+    cluster: &str,
+    program_id: &str,
+) -> Result<InitializationDetailRow, sqlx::Error> {
+    let organization_id = BigDecimal::from(organization_id);
+
+    sqlx::query_as!(
+        InitializationDetailRow,
+        r#"
+        WITH latest_submission AS (
+            SELECT
+                submission_id,
+                status,
+                transaction_signature
+            FROM transaction_submissions
+            WHERE organization_id = $1
+              AND instruction_name = $3
+              AND cluster = $4
+              AND program_id = $5
+            ORDER BY submission_id DESC
+            LIMIT 1
+        )
+        SELECT
+            m.member_id AS owner_member_id,
+            s.submission_id AS "submission_id?",
+            s.status AS "submission_status?",
+            s.transaction_signature AS "transaction_signature?",
+            j.job_id AS "reconciliation_job_id?",
+            j.status AS "reconciliation_status?"
+        FROM organization_members AS m
+        LEFT JOIN latest_submission AS s
+            ON TRUE
+        LEFT JOIN jobs AS j
+            ON j.submission_id = s.submission_id
+            AND j.job_type = $6
+        WHERE m.organization_id = $1
+          AND (m.requested_roles & $2) <> 0
+        ORDER BY j.job_id DESC NULLS LAST
+        LIMIT 1
+        "#,
+        organization_id,
+        ROLE_OWNER,
+        instruction,
+        cluster,
+        program_id,
+        RECONCILE_TRANSACTION_SUBMISSION_JOB,
     )
     .fetch_one(connection)
     .await

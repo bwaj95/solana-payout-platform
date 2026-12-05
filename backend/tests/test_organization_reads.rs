@@ -1025,3 +1025,503 @@ async fn projection_access_and_response_are_scoped_to_the_current_deployment(
 
     Ok(())
 }
+
+/*
+ * Insert a synthetic reported initialization attempt.
+ *
+ * This is test-fixture setup, not the production reporting flow.
+ * It deliberately does not enqueue a reconciliation job, allowing tests
+ * to exercise the unexpected "submission exists, job missing" case.
+ *
+ * Everything happens inside SQLx's isolated test database.
+ * No transaction is submitted to Solana.
+ */
+async fn insert_initialization_read_submission(
+    pool: &PgPool,
+    organization_id: &str,
+) -> TestResult<(i64, String)> {
+    let organization_id = organization_id.parse::<BigDecimal>()?;
+    let signature = bs58::encode(rand::random::<[u8; 64]>()).into_string();
+
+    let submission_id = sqlx::query_scalar::<_, i64>(
+        r#"
+        INSERT INTO transaction_submissions (
+            organization_id,
+            cluster,
+            program_id,
+            instruction_name,
+            signer_wallet,
+            entity_key,
+            request_payload,
+            transaction_signature,
+            last_valid_block_height,
+            status,
+            submitted_at
+        )
+        SELECT
+            m.organization_id,
+            'devnet',
+            $2,
+            'initialize_organization',
+            m.requested_authorized_wallet,
+            jsonb_build_object(
+                'organization_id', m.organization_id::TEXT
+            ),
+            jsonb_build_object(
+                'organization_id', m.organization_id::TEXT,
+                'owner_member_id', m.member_id::TEXT
+            ),
+            $3,
+            1000000,
+            'submitted',
+            now()
+        FROM organization_members AS m
+        WHERE m.organization_id = $1
+          AND (m.requested_roles & 1) <> 0
+        RETURNING submission_id
+        "#,
+    )
+    .bind(&organization_id)
+    .bind(PROGRAM_ID)
+    .bind(&signature)
+    .fetch_one(pool)
+    .await?;
+
+    Ok((submission_id, signature))
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn draft_initialization_details_include_owner_without_submission(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+    let token = authenticate_wallet(&app).await?;
+
+    let organization_id = create_organization(&app, &token, "Draft initialization").await?;
+
+    let numeric_id = organization_id.parse::<BigDecimal>()?;
+
+    let owner_member_id = sqlx::query_scalar::<_, BigDecimal>(
+        r#"
+        SELECT member_id
+        FROM organization_members
+        WHERE organization_id = $1
+          AND (requested_roles & 1) <> 0
+        "#,
+    )
+    .bind(&numeric_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    let detail = send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+    let initialization = detail
+        .get("initializationDetail")
+        .expect("detail response must contain initializationDetail");
+
+    assert!(initialization.is_object());
+
+    assert_eq!(
+        initialization["ownerMemberId"],
+        json!(owner_member_id.to_string())
+    );
+
+    // Check field presence too: a missing field must not pass as null.
+    assert_eq!(initialization.get("latestSubmission"), Some(&Value::Null));
+
+    assert_eq!(detail.get("chainAccount"), Some(&Value::Null));
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn latest_initialization_submission_is_preserved_when_job_is_missing(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+    let token = authenticate_wallet(&app).await?;
+
+    let organization_id = create_organization(&app, &token, "Latest initialization").await?;
+
+    set_fixture_lifecycle(&pool, &organization_id, "provisioning", "provisioning").await?;
+
+    let (older_id, older_signature) =
+        insert_initialization_read_submission(&pool, &organization_id).await?;
+
+    // Only the older attempt has a reconciliation job.
+    sqlx::query(
+        r#"
+        INSERT INTO jobs (
+            organization_id,
+            submission_id,
+            job_type
+        )
+        SELECT
+            organization_id,
+            submission_id,
+            'reconcile_transaction_submission'
+        FROM transaction_submissions
+        WHERE submission_id = $1
+        "#,
+    )
+    .bind(older_id)
+    .execute(&pool)
+    .await?;
+
+    let (newer_id, newer_signature) =
+        insert_initialization_read_submission(&pool, &organization_id).await?;
+
+    assert!(newer_id > older_id);
+    assert_ne!(newer_signature, older_signature);
+
+    /*
+     * Touch the older attempt after creating the newer one.
+     * "Latest attempt" must follow submission_id, not updated_at.
+     */
+    sqlx::query(
+        r#"
+        UPDATE transaction_submissions
+        SET last_checked_at = now()
+        WHERE submission_id = $1
+        "#,
+    )
+    .bind(older_id)
+    .execute(&pool)
+    .await?;
+
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    let detail = send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+    let latest = &detail["initializationDetail"]["latestSubmission"];
+
+    assert!(latest.is_object());
+    assert_eq!(latest["submissionStatus"], "submitted");
+    assert_eq!(
+        latest["transactionSignature"].as_str(),
+        Some(newer_signature.as_str())
+    );
+
+    assert_eq!(latest.get("reconciliationStatus"), Some(&Value::Null));
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn initialization_details_return_only_the_reconciliation_job_status(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+    let token = authenticate_wallet(&app).await?;
+
+    let organization_id = create_organization(&app, &token, "Reconciliation status").await?;
+
+    set_fixture_lifecycle(&pool, &organization_id, "provisioning", "provisioning").await?;
+
+    let (submission_id, signature) =
+        insert_initialization_read_submission(&pool, &organization_id).await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO jobs (
+            organization_id,
+            submission_id,
+            job_type,
+            status,
+            attempts,
+            max_attempts,
+            completed_at,
+            last_error
+        )
+        SELECT
+            organization_id,
+            submission_id,
+            'reconcile_transaction_submission',
+            'dead',
+            30,
+            30,
+            now(),
+            'test-only internal diagnostic'
+        FROM transaction_submissions
+        WHERE submission_id = $1
+        "#,
+    )
+    .bind(submission_id)
+    .execute(&pool)
+    .await?;
+
+    /*
+     * Insert a newer job for the same submission, but a different type.
+     * Without the job_type filter, its queued status could be selected.
+     */
+    sqlx::query(
+        r#"
+        INSERT INTO jobs (
+            organization_id,
+            submission_id,
+            job_type
+        )
+        SELECT
+            organization_id,
+            submission_id,
+            'other_test_job'
+        FROM transaction_submissions
+        WHERE submission_id = $1
+        "#,
+    )
+    .bind(submission_id)
+    .execute(&pool)
+    .await?;
+
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    let detail = send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+    let latest = &detail["initializationDetail"]["latestSubmission"];
+
+    assert_eq!(
+        latest["transactionSignature"].as_str(),
+        Some(signature.as_str())
+    );
+
+    // A dead reconciliation job does not prove transaction failure.
+    assert_eq!(latest["submissionStatus"], "submitted");
+    assert_eq!(latest["reconciliationStatus"], "dead");
+
+    // Internal job diagnostics are not part of this public response.
+    assert!(latest.get("lastError").is_none());
+    assert!(!detail.to_string().contains("test-only internal diagnostic"));
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn initialization_submission_lookup_is_scoped_to_organization_and_deployment(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+    let token = authenticate_wallet(&app).await?;
+
+    let organization_id = create_organization(&app, &token, "Target organization").await?;
+
+    let other_organization_id = create_organization(&app, &token, "Other organization").await?;
+
+    set_fixture_lifecycle(&pool, &organization_id, "provisioning", "provisioning").await?;
+
+    let (expected_id, expected_signature) =
+        insert_initialization_read_submission(&pool, &organization_id).await?;
+
+    let other_program_id = test_public_key();
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    /*
+     * Each case differs from the requested initialization scope in
+     * exactly one dimension.
+     *
+     * The wallet owns both organizations. Authorization to read both
+     * does not mean their initialization histories can be mixed.
+     */
+    let unrelated_cases = [
+        (
+            other_organization_id.as_str(),
+            "devnet",
+            PROGRAM_ID,
+            "initialize_organization",
+        ),
+        (
+            organization_id.as_str(),
+            "testnet",
+            PROGRAM_ID,
+            "initialize_organization",
+        ),
+        (
+            organization_id.as_str(),
+            "devnet",
+            other_program_id.as_str(),
+            "initialize_organization",
+        ),
+        (
+            organization_id.as_str(),
+            "devnet",
+            PROGRAM_ID,
+            "other_test_instruction",
+        ),
+    ];
+
+    for (fixture_organization_id, cluster, program_id, instruction_name) in unrelated_cases {
+        let (unrelated_id, _) =
+            insert_initialization_read_submission(&pool, fixture_organization_id).await?;
+
+        assert!(
+            unrelated_id > expected_id,
+            "the unrelated attempt must be newer"
+        );
+
+        /*
+         * Adjust this synthetic attempt to represent the current case.
+         * This modifies only the isolated test database.
+         */
+        sqlx::query(
+            r#"
+            UPDATE transaction_submissions
+            SET
+                cluster = $2,
+                program_id = $3,
+                instruction_name = $4
+            WHERE submission_id = $1
+            "#,
+        )
+        .bind(unrelated_id)
+        .bind(cluster)
+        .bind(program_id)
+        .bind(instruction_name)
+        .execute(&pool)
+        .await?;
+
+        let detail =
+            send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+        let latest = &detail["initializationDetail"]["latestSubmission"];
+
+        assert_eq!(
+            latest["transactionSignature"].as_str(),
+            Some(expected_signature.as_str()),
+            "wrong submission after inserting attempt for \
+             organization={fixture_organization_id}, \
+             cluster={cluster}, program={program_id}, \
+             instruction={instruction_name}"
+        );
+
+        assert_eq!(latest["submissionStatus"], "submitted");
+
+        assert_eq!(latest.get("reconciliationStatus"), Some(&Value::Null));
+    }
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn completed_initialization_details_are_returned_with_finalized_projection(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+    let token = authenticate_wallet(&app).await?;
+    let wallet = wallet_address_for_session(&app, &token).await?;
+
+    let organization_id = create_organization(&app, &token, "Completed initialization").await?;
+
+    let numeric_id = organization_id.parse::<BigDecimal>()?;
+
+    let owner_member_id = sqlx::query_scalar::<_, BigDecimal>(
+        r#"
+        SELECT member_id
+        FROM organization_members
+        WHERE organization_id = $1
+          AND (requested_roles & 1) <> 0
+        "#,
+    )
+    .bind(&numeric_id)
+    .fetch_one(&pool)
+    .await?;
+
+    let (submission_id, signature) =
+        insert_initialization_read_submission(&pool, &organization_id).await?;
+
+    /*
+     * Prepare the finalized projections required by the active-member
+     * read policy. These are synthetic fixtures, not RPC observations.
+     */
+    insert_owner_projection_fixture(
+        &pool,
+        &organization_id,
+        &wallet,
+        "devnet",
+        PROGRAM_ID,
+        "finalized",
+    )
+    .await?;
+
+    set_fixture_lifecycle(&pool, &organization_id, "active", "active").await?;
+
+    sqlx::query(
+        r#"
+        UPDATE transaction_submissions
+        SET
+            status = 'finalized',
+            confirmed_slot = 1000,
+            observed_commitment = 'finalized',
+            last_checked_at = now(),
+            confirmed_at = now(),
+            finalized_at = now()
+        WHERE submission_id = $1
+        "#,
+    )
+    .bind(submission_id)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO jobs (
+            organization_id,
+            submission_id,
+            job_type,
+            status,
+            attempts,
+            max_attempts,
+            completed_at
+        )
+        SELECT
+            organization_id,
+            submission_id,
+            'reconcile_transaction_submission',
+            'succeeded',
+            1,
+            30,
+            now()
+        FROM transaction_submissions
+        WHERE submission_id = $1
+        "#,
+    )
+    .bind(submission_id)
+    .execute(&pool)
+    .await?;
+
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    let detail = send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+    assert_eq!(
+        detail["organization"]["organizationId"].as_str(),
+        Some(organization_id.as_str())
+    );
+    assert_eq!(detail["organization"]["status"], "active");
+
+    let chain_account = &detail["chainAccount"];
+
+    assert!(chain_account.is_object());
+    assert_eq!(chain_account["cluster"], "devnet");
+    assert_eq!(chain_account["programId"], PROGRAM_ID);
+    assert_eq!(chain_account["observedCommitment"], "finalized");
+
+    let initialization = &detail["initializationDetail"];
+
+    assert_eq!(
+        initialization["ownerMemberId"],
+        json!(owner_member_id.to_string())
+    );
+
+    let latest = &initialization["latestSubmission"];
+
+    assert!(latest.is_object());
+    assert_eq!(latest["submissionStatus"], "finalized");
+    assert_eq!(
+        latest["transactionSignature"].as_str(),
+        Some(signature.as_str())
+    );
+    assert_eq!(latest["reconciliationStatus"], "succeeded");
+
+    Ok(())
+}

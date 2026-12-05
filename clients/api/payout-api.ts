@@ -69,9 +69,21 @@ export type OrganizationChainAccountResponse = {
   lastSyncedAt: string;
 };
 
+export type LatestSubmissionResponse = {
+  submissionStatus: string;
+  transactionSignature: string;
+  reconciliationStatus: string | null;
+};
+
+export type InitializationDetailResponse = {
+  ownerMemberId: string;
+  latestSubmission: LatestSubmissionResponse | null;
+};
+
 export type OrganizationDetailResponse = {
   organization: OrganizationResponse;
   chainAccount: OrganizationChainAccountResponse | null;
+  initializationDetail: InitializationDetailResponse;
 };
 
 export type InitializationSubmissionRequest = {

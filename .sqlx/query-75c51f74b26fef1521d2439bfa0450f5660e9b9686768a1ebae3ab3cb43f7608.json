@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH latest_submission AS (\n            SELECT\n                submission_id,\n                status,\n                transaction_signature\n            FROM transaction_submissions\n            WHERE organization_id = $1\n              AND instruction_name = $3\n              AND cluster = $4\n              AND program_id = $5\n            ORDER BY submission_id DESC\n            LIMIT 1\n        )\n        SELECT\n            m.member_id AS owner_member_id,\n            s.submission_id AS \"submission_id?\",\n            s.status AS \"submission_status?\",\n            s.transaction_signature AS \"transaction_signature?\",\n            j.job_id AS \"reconciliation_job_id?\",\n            j.status AS \"reconciliation_status?\"\n        FROM organization_members AS m\n        LEFT JOIN latest_submission AS s\n            ON TRUE\n        LEFT JOIN jobs AS j\n            ON j.submission_id = s.submission_id\n            AND j.job_type = $6\n        WHERE m.organization_id = $1\n          AND (m.requested_roles & $2) <> 0\n        ORDER BY j.job_id DESC NULLS LAST\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_member_id",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "submission_id?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "submission_status?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "transaction_signature?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "reconciliation_job_id?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "reconciliation_status?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Numeric",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "75c51f74b26fef1521d2439bfa0450f5660e9b9686768a1ebae3ab3cb43f7608"
+}
