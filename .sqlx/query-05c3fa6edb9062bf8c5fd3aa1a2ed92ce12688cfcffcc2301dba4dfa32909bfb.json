@@ -1,0 +1,157 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH authorized_organization AS (\n            SELECT\n                o.organization_id,\n                o.name,\n                o.status,\n                o.created_at,\n                o.updated_at\n            FROM organizations AS o\n            WHERE o.organization_id = $8\n              AND EXISTS (\n                SELECT 1\n                FROM organization_members AS m\n                WHERE m.organization_id = o.organization_id\n                  AND (\n                    (\n                        o.status IN ($4, $5)\n                        AND m.lifecycle_status IN ($4, $5)\n                        AND (m.requested_roles & $7) <> 0\n                        AND m.requested_authorized_wallet = $1\n                    )\n                    OR\n                    (\n                        o.status = $6\n                        AND m.lifecycle_status = $6\n                        AND EXISTS (\n                            SELECT 1\n                            FROM member_chain_accounts AS chain\n                            WHERE chain.organization_id = m.organization_id\n                              AND chain.member_id = m.member_id\n                              AND chain.cluster = $2\n                              AND chain.program_id = $3\n                              AND chain.authorized_wallet = $1\n                              AND chain.active = TRUE\n                              AND chain.observed_commitment = 'finalized'\n                        )\n                    )\n                  )\n              )\n        ),\n        latest_submission AS (\n            SELECT\n                submission_id,\n                status,\n                transaction_signature\n            FROM transaction_submissions\n            WHERE organization_id = $8\n              AND instruction_name = $9\n              AND cluster = $2\n              AND program_id = $3\n            ORDER BY submission_id DESC\n            LIMIT 1\n        )\n        SELECT\n            o.organization_id AS \"organization_id!\",\n            o.name AS \"name!\",\n            o.status AS \"status!\",\n            o.created_at AS \"created_at!\",\n            o.updated_at AS \"updated_at!\",\n\n            c.cluster AS \"chain_cluster?\",\n            c.program_id AS \"chain_program_id?\",\n            c.organization_pda AS \"chain_organization_pda?\",\n            c.creator_wallet AS \"chain_creator_wallet?\",\n            c.owner_member_pda AS \"chain_owner_member_pda?\",\n            c.paused AS \"chain_paused?\",\n            c.bump AS \"chain_bump?\",\n            c.observed_slot AS \"chain_observed_slot?\",\n            c.observed_commitment AS \"chain_observed_commitment?\",\n            c.first_observed_at AS \"chain_first_observed_at?\",\n            c.last_synced_at AS \"chain_last_synced_at?\",\n\n            owner.member_id AS \"owner_member_id?\",\n\n            s.submission_id AS \"submission_id?\",\n            s.status AS \"submission_status?\",\n            s.transaction_signature AS \"transaction_signature?\",\n\n            j.job_id AS \"reconciliation_job_id?\",\n            j.status AS \"reconciliation_status?\"\n\n        FROM authorized_organization AS o\n\n        LEFT JOIN organization_members AS owner\n            ON owner.organization_id = o.organization_id\n           AND (owner.requested_roles & $7) <> 0\n\n        LEFT JOIN organization_chain_accounts AS c\n            ON c.organization_id = o.organization_id\n           AND c.cluster = $2\n           AND c.program_id = $3\n\n        LEFT JOIN latest_submission AS s\n            ON TRUE\n\n        LEFT JOIN jobs AS j\n            ON j.submission_id = s.submission_id\n           AND j.job_type = $10\n\n        ORDER BY j.job_id DESC NULLS LAST\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "organization_id!",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 4,
+        "name": "updated_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "chain_cluster?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "chain_program_id?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "chain_organization_pda?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "chain_creator_wallet?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "chain_owner_member_pda?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "chain_paused?",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 11,
+        "name": "chain_bump?",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 12,
+        "name": "chain_observed_slot?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 13,
+        "name": "chain_observed_commitment?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 14,
+        "name": "chain_first_observed_at?",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 15,
+        "name": "chain_last_synced_at?",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 16,
+        "name": "owner_member_id?",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 17,
+        "name": "submission_id?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 18,
+        "name": "submission_status?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 19,
+        "name": "transaction_signature?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 20,
+        "name": "reconciliation_job_id?",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 21,
+        "name": "reconciliation_status?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Numeric",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "05c3fa6edb9062bf8c5fd3aa1a2ed92ce12688cfcffcc2301dba4dfa32909bfb"
+}

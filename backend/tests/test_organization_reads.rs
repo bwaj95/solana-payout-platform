@@ -1525,3 +1525,189 @@ async fn completed_initialization_details_are_returned_with_finalized_projection
 
     Ok(())
 }
+
+/*
+ * Deliberately break the owner-role invariant in an isolated test database.
+ *
+ * Normal creation inserts the organization and owner atomically.
+ * This test does not suggest otherwise.
+ *
+ * An active member remains authorized through its finalized projection.
+ * If the required owner summary is missing, return an internal error
+ * instead of incorrectly treating the organization as nonexistent.
+ */
+#[sqlx::test(migrations = "../migrations")]
+async fn authorized_organization_without_owner_returns_an_internal_error(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+
+    let token = authenticate_wallet(&app).await?;
+    let outsider_token = authenticate_wallet(&app).await?;
+    let wallet = wallet_address_for_session(&app, &token).await?;
+
+    let organization_id = create_organization(&app, &token, "Owner invariant").await?;
+
+    insert_owner_projection_fixture(
+        &pool,
+        &organization_id,
+        &wallet,
+        "devnet",
+        PROGRAM_ID,
+        "finalized",
+    )
+    .await?;
+
+    set_fixture_lifecycle(&pool, &organization_id, "active", "active").await?;
+
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    // Establish that this is initially a valid, accessible organization.
+    send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+    let numeric_id = organization_id.parse::<BigDecimal>()?;
+
+    /*
+     * Remove only the application member's OWNER bit.
+     *
+     * The member row and finalized membership projection remain.
+     * Active-member authorization does not require the OWNER role.
+     *
+     * Initial roles 3 become 2, so the nonzero-role constraint remains valid.
+     */
+    let changed = sqlx::query(
+        r#"
+        UPDATE organization_members
+        SET requested_roles = requested_roles & ~1
+        WHERE organization_id = $1
+          AND (requested_roles & 1) <> 0
+        "#,
+    )
+    .bind(&numeric_id)
+    .execute(&pool)
+    .await?;
+
+    assert_eq!(changed.rows_affected(), 1);
+
+    let detail = send_json(
+        &app,
+        Method::GET,
+        &path,
+        Some(&token),
+        None,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await?;
+
+    assert_eq!(detail["error"]["code"], "inconsistent_initialization_state");
+
+    /*
+     * An outsider still receives 404.
+     * Internal inconsistencies must not bypass the access restriction.
+     */
+    let denied = send_json(
+        &app,
+        Method::GET,
+        &path,
+        Some(&outsider_token),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+
+    assert_eq!(denied["error"]["code"], "organization_not_found");
+
+    Ok(())
+}
+
+/*
+ * The normal enqueue workflow deduplicates reconciliation jobs.
+ * However, the schema permits multiple jobs for one submission.
+ *
+ * Verify our explicit read policy: return the matching reconciliation
+ * job with the largest job_id.
+ */
+#[sqlx::test(migrations = "../migrations")]
+async fn initialization_details_choose_the_latest_matching_reconciliation_job(
+    pool: PgPool,
+) -> TestResult<()> {
+    let app = test_app(pool.clone());
+    let token = authenticate_wallet(&app).await?;
+
+    let organization_id = create_organization(&app, &token, "Latest matching job").await?;
+
+    let numeric_id = organization_id.parse::<BigDecimal>()?;
+
+    let (submission_id, signature) =
+        insert_initialization_read_submission(&pool, &organization_id).await?;
+
+    // An older matching job has already exhausted its attempt budget.
+    let older_job_id = sqlx::query_scalar::<_, i64>(
+        r#"
+        INSERT INTO jobs (
+            organization_id,
+            submission_id,
+            job_type,
+            status,
+            attempts,
+            max_attempts,
+            completed_at
+        )
+        VALUES (
+            $1,
+            $2,
+            'reconcile_transaction_submission',
+            'dead',
+            1,
+            1,
+            now()
+        )
+        RETURNING job_id
+        "#,
+    )
+    .bind(&numeric_id)
+    .bind(submission_id)
+    .fetch_one(&pool)
+    .await?;
+
+    // A newer matching job is queued.
+    let newer_job_id = sqlx::query_scalar::<_, i64>(
+        r#"
+        INSERT INTO jobs (
+            organization_id,
+            submission_id,
+            job_type
+        )
+        VALUES (
+            $1,
+            $2,
+            'reconcile_transaction_submission'
+        )
+        RETURNING job_id
+        "#,
+    )
+    .bind(&numeric_id)
+    .bind(submission_id)
+    .fetch_one(&pool)
+    .await?;
+
+    assert!(newer_job_id > older_job_id);
+
+    let path = format!("{ORGANIZATIONS_PATH}/{organization_id}");
+
+    let detail = send_json(&app, Method::GET, &path, Some(&token), None, StatusCode::OK).await?;
+
+    let latest = &detail["initializationDetail"]["latestSubmission"];
+
+    assert_eq!(
+        latest["transactionSignature"].as_str(),
+        Some(signature.as_str())
+    );
+
+    assert_eq!(latest["submissionStatus"], "submitted");
+
+    // Return the newer job's status, not the older job's dead status.
+    assert_eq!(latest["reconciliationStatus"], "queued");
+
+    Ok(())
+}

@@ -175,6 +175,199 @@ struct InitializationDetailRow {
     reconciliation_status: Option<String>,
 }
 
+/*
+ * The combined query will return one flat database row.
+ *
+ * We will later convert this into the existing nested API response:
+ * organization, chain_account, and initialization_detail.
+ */
+#[derive(Debug)]
+struct OrganizationDetailRow {
+    // Required root: the authorized organization.
+    organization_id: BigDecimal,
+    name: String,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+
+    /*
+     * Optional organization projection for the current deployment.
+     *
+     * Before initialization is reconciled, this projection may not exist.
+     * LEFT JOIN then returns NULL for all these fields.
+     */
+    chain_cluster: Option<String>,
+    chain_program_id: Option<String>,
+    chain_organization_pda: Option<String>,
+    chain_creator_wallet: Option<String>,
+    chain_owner_member_pda: Option<String>,
+    chain_paused: Option<bool>,
+    chain_bump: Option<i16>,
+    chain_observed_slot: Option<i64>,
+    chain_observed_commitment: Option<String>,
+    chain_first_observed_at: Option<DateTime<Utc>>,
+    chain_last_synced_at: Option<DateTime<Utc>>,
+
+    /*
+     * Required by our application, but nullable in the SQL result because
+     * we will LEFT JOIN the owner. Conversion will validate its presence.
+     */
+    owner_member_id: Option<BigDecimal>,
+
+    // A draft organization may not have an initialization submission yet.
+    submission_id: Option<i64>,
+    submission_status: Option<String>,
+    transaction_signature: Option<String>,
+
+    // Preserve an existing submission even if its expected job is missing.
+    reconciliation_job_id: Option<i64>,
+    reconciliation_status: Option<String>,
+}
+
+/*
+ * Convert the flat database result into the existing nested API response.
+ *
+ * TryFrom is used because conversion can fail if required stored
+ * information is unexpectedly missing.
+ *
+ * This performs no database queries or Solana RPC calls.
+ */
+impl TryFrom<OrganizationDetailRow> for OrganizationDetailResponse {
+    type Error = AppError;
+
+    fn try_from(row: OrganizationDetailRow) -> Result<Self, Self::Error> {
+        /*
+         * The owner is required by our application.
+         *
+         * It is Option in the database-row struct only because the query
+         * uses LEFT JOIN, allowing us to detect an unexpected missing owner.
+         */
+        let owner_member_id = row
+            .owner_member_id
+            .ok_or(AppError::InconsistentInitializationState(
+                "organization has no bootstrap owner member",
+            ))?
+            .to_string();
+
+        /*
+         * All projection fields come from the same joined account row.
+         *
+         * - All None: no projection exists yet; this is normal.
+         * - All Some: construct the projection response.
+         * - Mixed: reject an inconsistent result.
+         */
+        let chain_account = match (
+            row.chain_cluster,
+            row.chain_program_id,
+            row.chain_organization_pda,
+            row.chain_creator_wallet,
+            row.chain_owner_member_pda,
+            row.chain_paused,
+            row.chain_bump,
+            row.chain_observed_slot,
+            row.chain_observed_commitment,
+            row.chain_first_observed_at,
+            row.chain_last_synced_at,
+        ) {
+            (None, None, None, None, None, None, None, None, None, None, None) => None,
+
+            (
+                Some(cluster),
+                Some(program_id),
+                Some(organization_pda),
+                Some(creator_wallet),
+                Some(owner_member_pda),
+                Some(paused),
+                Some(bump),
+                Some(observed_slot),
+                Some(observed_commitment),
+                Some(first_observed_at),
+                Some(last_synced_at),
+            ) => Some(OrganizationChainAccountResponse {
+                cluster,
+                program_id,
+                organization_pda,
+                creator_wallet,
+                owner_member_pda,
+                paused,
+                bump,
+                observed_slot,
+                observed_commitment,
+                first_observed_at,
+                last_synced_at,
+            }),
+
+            _ => {
+                return Err(AppError::InconsistentInitializationState(
+                    "organization chain projection fields disagree",
+                ));
+            }
+        };
+
+        /*
+         * Preserve the existing distinction between:
+         * - no matching reconciliation job;
+         * - a matching job with its status.
+         */
+        let reconciliation_status = match (row.reconciliation_job_id, row.reconciliation_status) {
+            (None, None) => None,
+
+            (Some(_), Some(status)) => Some(status),
+
+            _ => {
+                return Err(AppError::InconsistentInitializationState(
+                    "reconciliation job ID and status disagree",
+                ));
+            }
+        };
+
+        /*
+         * No submission is normal before an initialization attempt.
+         *
+         * An existing reported submission must have its status and
+         * transaction signature.
+         */
+        let latest_submission = match row.submission_id {
+            None => None,
+
+            Some(_) => {
+                let submission_status =
+                    row.submission_status
+                        .ok_or(AppError::InconsistentInitializationState(
+                            "submission exists without a status",
+                        ))?;
+
+                let transaction_signature =
+                    row.transaction_signature
+                        .ok_or(AppError::InconsistentInitializationState(
+                            "reported initialization submission has no signature",
+                        ))?;
+
+                Some(LatestSubmissionResponse {
+                    submission_status,
+                    transaction_signature,
+                    reconciliation_status,
+                })
+            }
+        };
+
+        Ok(Self {
+            organization: OrganizationResponse::from(OrganizationRow {
+                organization_id: row.organization_id,
+                name: row.name,
+                status: row.status,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            }),
+            chain_account,
+            initialization_detail: InitializationDetailResponse {
+                owner_member_id,
+                latest_submission,
+            },
+        })
+    }
+}
+
 #[derive(Debug)]
 struct OrganizationMemberRow {
     organization_id: BigDecimal,
@@ -353,19 +546,15 @@ async fn get_organization(
     State(state): State<AppState>,
     Path(organization_id): Path<u64>,
 ) -> Result<Json<OrganizationDetailResponse>, AppError> {
-    let mut transaction = state
-        .db
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
-
     /*
-     * Fetch the organization only if this wallet may read it.
+     * Fetch the authorized organization and its related details
+     * using one SQL statement.
      *
-     * A nonexistent organization and an inaccessible organization both
-     * produce None. We intentionally return the same 404 response.
+     * A nonexistent organization and an inaccessible organization
+     * both return None, preserving the existing 404 behavior.
      */
-    let organization = fetch_organization(
-        &mut transaction,
+    let row = fetch_organization_detail(
+        &state.db,
         organization_id,
         &authenticated_wallet.wallet_address,
         &state.solana.cluster,
@@ -374,89 +563,11 @@ async fn get_organization(
     .await?
     .ok_or(AppError::OrganizationNotFound)?;
 
-    let chain_account = fetch_organization_chain_accounts(
-        &mut transaction,
-        organization_id,
-        &state.solana.cluster,
-        &state.solana.program_id,
-    )
-    .await?
-    .map(OrganizationChainAccountResponse::from);
-
-    // fetch initializaiton details using join query here
-    let initialization_detail_row = fetch_submission_initialization(
-        &mut transaction,
-        organization_id,
-        INITIALIZE_ORGANIZATION_INSTRUCTION,
-        &state.solana.cluster,
-        &state.solana.program_id,
-    )
-    .await?;
-
-    let owner_member_id = initialization_detail_row.owner_member_id.to_string();
-
     /*
-     * A missing job is represented by both fields being None.
-     * An existing job must have a status.
+     * Convert the flat database row into our nested API response.
+     * Propagate an error if required stored information is missing.
      */
-    let reconciliation_status = match (
-        initialization_detail_row.reconciliation_job_id,
-        initialization_detail_row.reconciliation_status,
-    ) {
-        (None, None) => None,
-
-        (Some(_), Some(status)) => Some(status),
-
-        _ => {
-            return Err(AppError::InconsistentInitializationState(
-                "reconciliation job ID and status disagree",
-            ));
-        }
-    };
-
-    /*
-     * No submission is a normal state for a draft.
-     *
-     * An existing reported submission must have its status and signature.
-     * Move those individual fields into the response, not the entire row.
-     */
-    let latest_submission = match initialization_detail_row.submission_id {
-        None => None,
-
-        Some(_) => {
-            let submission_status = initialization_detail_row.submission_status.ok_or(
-                AppError::InconsistentInitializationState("submission exists without a status"),
-            )?;
-
-            let transaction_signature = initialization_detail_row.transaction_signature.ok_or(
-                AppError::InconsistentInitializationState(
-                    "reported initialization submission has no signature",
-                ),
-            )?;
-
-            Some(LatestSubmissionResponse {
-                submission_status,
-                transaction_signature,
-                reconciliation_status,
-            })
-        }
-    };
-
-    let initialization_detail = InitializationDetailResponse {
-        owner_member_id,
-        latest_submission,
-    };
-
-    /*
-     * Explicitly finish the shared read snapshot before returning.
-     */
-    transaction.commit().await?;
-
-    let response = OrganizationDetailResponse {
-        organization: OrganizationResponse::from(organization),
-        chain_account,
-        initialization_detail,
-    };
+    let response = OrganizationDetailResponse::try_from(row)?;
 
     Ok(Json(response))
 }
@@ -779,5 +890,140 @@ async fn fetch_submission_initialization(
         RECONCILE_TRANSACTION_SUBMISSION_JOB,
     )
     .fetch_one(connection)
+    .await
+}
+
+/*
+ * Fetch the authorized organization and its detail information in one
+ * SQL statement.
+ *
+ * Authorization remains part of the root lookup. Joining related data
+ * does not give an unauthorized wallet access to the organization.
+ */
+async fn fetch_organization_detail(
+    pool: &PgPool,
+    organization_id: u64,
+    wallet_address: &str,
+    cluster: &str,
+    program_id: &str,
+) -> Result<Option<OrganizationDetailRow>, sqlx::Error> {
+    let organization_id = BigDecimal::from(organization_id);
+
+    sqlx::query_as!(
+        OrganizationDetailRow,
+        r#"
+        WITH authorized_organization AS (
+            SELECT
+                o.organization_id,
+                o.name,
+                o.status,
+                o.created_at,
+                o.updated_at
+            FROM organizations AS o
+            WHERE o.organization_id = $8
+              AND EXISTS (
+                SELECT 1
+                FROM organization_members AS m
+                WHERE m.organization_id = o.organization_id
+                  AND (
+                    (
+                        o.status IN ($4, $5)
+                        AND m.lifecycle_status IN ($4, $5)
+                        AND (m.requested_roles & $7) <> 0
+                        AND m.requested_authorized_wallet = $1
+                    )
+                    OR
+                    (
+                        o.status = $6
+                        AND m.lifecycle_status = $6
+                        AND EXISTS (
+                            SELECT 1
+                            FROM member_chain_accounts AS chain
+                            WHERE chain.organization_id = m.organization_id
+                              AND chain.member_id = m.member_id
+                              AND chain.cluster = $2
+                              AND chain.program_id = $3
+                              AND chain.authorized_wallet = $1
+                              AND chain.active = TRUE
+                              AND chain.observed_commitment = 'finalized'
+                        )
+                    )
+                  )
+              )
+        ),
+        latest_submission AS (
+            SELECT
+                submission_id,
+                status,
+                transaction_signature
+            FROM transaction_submissions
+            WHERE organization_id = $8
+              AND instruction_name = $9
+              AND cluster = $2
+              AND program_id = $3
+            ORDER BY submission_id DESC
+            LIMIT 1
+        )
+        SELECT
+            o.organization_id AS "organization_id!",
+            o.name AS "name!",
+            o.status AS "status!",
+            o.created_at AS "created_at!",
+            o.updated_at AS "updated_at!",
+
+            c.cluster AS "chain_cluster?",
+            c.program_id AS "chain_program_id?",
+            c.organization_pda AS "chain_organization_pda?",
+            c.creator_wallet AS "chain_creator_wallet?",
+            c.owner_member_pda AS "chain_owner_member_pda?",
+            c.paused AS "chain_paused?",
+            c.bump AS "chain_bump?",
+            c.observed_slot AS "chain_observed_slot?",
+            c.observed_commitment AS "chain_observed_commitment?",
+            c.first_observed_at AS "chain_first_observed_at?",
+            c.last_synced_at AS "chain_last_synced_at?",
+
+            owner.member_id AS "owner_member_id?",
+
+            s.submission_id AS "submission_id?",
+            s.status AS "submission_status?",
+            s.transaction_signature AS "transaction_signature?",
+
+            j.job_id AS "reconciliation_job_id?",
+            j.status AS "reconciliation_status?"
+
+        FROM authorized_organization AS o
+
+        LEFT JOIN organization_members AS owner
+            ON owner.organization_id = o.organization_id
+           AND (owner.requested_roles & $7) <> 0
+
+        LEFT JOIN organization_chain_accounts AS c
+            ON c.organization_id = o.organization_id
+           AND c.cluster = $2
+           AND c.program_id = $3
+
+        LEFT JOIN latest_submission AS s
+            ON TRUE
+
+        LEFT JOIN jobs AS j
+            ON j.submission_id = s.submission_id
+           AND j.job_type = $10
+
+        ORDER BY j.job_id DESC NULLS LAST
+        LIMIT 1
+        "#,
+        wallet_address,
+        cluster,
+        program_id,
+        LifecycleStatus::Draft.as_str(),
+        LifecycleStatus::Provisioning.as_str(),
+        LifecycleStatus::Active.as_str(),
+        ROLE_OWNER,
+        organization_id,
+        INITIALIZE_ORGANIZATION_INSTRUCTION,
+        RECONCILE_TRANSACTION_SUBMISSION_JOB,
+    )
+    .fetch_optional(pool)
     .await
 }
