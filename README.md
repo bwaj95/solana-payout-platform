@@ -2,9 +2,96 @@
 
 An organization-governed payout protocol for securely paying employees, contractors, contributors, vendors, service providers, and other individual or organizational recipients on Solana.
 
-The current build includes a deployed Anchor public SPL-token settlement rail, a TypeScript devnet client, and a Rust/Axum/PostgreSQL control-plane foundation. The backend implements wallet authentication, organization provisioning, idempotent transaction tracking, a leased PostgreSQL job queue, finalized Solana transaction validation, on-chain account validation, and atomic reconciliation settlement.
+The platform consists of two Rust components: a conventional HTTP backend that coordinates application workflows and a deployed Anchor program that enforces the settlement rules on-chain.
 
-The public payout rail is working end-to-end on Solana devnet. The reconciliation worker runtime, broader product APIs, web dashboard, and MagicBlock private settlement rail remain under active development.
+**Current status:** the Rust API, PostgreSQL job queue, standalone reconciliation worker and authenticated organization-onboarding workflow are implemented. The governed SPL payout rail has been demonstrated end-to-end on Solana Devnet. The remaining product APIs and dashboard are in development.
+
+[Backend implementation](#backend-implementation) · [Current implementation status](#current-implementation-status) · [Devnet deployment](#devnet-deployment) · [Run locally](#run-locally)
+
+## Backend implementation
+
+**Stack:** Rust (2024 edition), Axum, Tokio, SQLx, PostgreSQL, Serde, Reqwest, tracing and Docker Compose. The backend is a separate Cargo package with two executables: an HTTP API and a reconciliation worker.
+
+### Service architecture
+
+```mermaid
+flowchart TD
+    Client["TypeScript client / wallet signer"] -->|HTTP requests| API["Axum API"]
+    Client -->|Signed transactions| Chain["Solana Devnet"]
+    API -->|Sessions, organizations, submissions, jobs| DB[("PostgreSQL")]
+    Worker["Tokio reconciliation worker"] -->|Claim jobs and settle outcomes| DB
+    Worker -->|Verify finalized transactions and accounts| Chain
+```
+
+The API records application intent and serves an authorized read model. The wallet signs and submits transactions. A separate worker independently establishes whether the corresponding on-chain state is valid and finalized before activating the database records.
+
+### Implemented HTTP API
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/health`, `/ready` | Liveness and PostgreSQL readiness |
+| POST | `/api/v1/auth/challenge` | Issue an expiring wallet-signature challenge |
+| POST | `/api/v1/auth/verify` | Verify the signature and create a session |
+| GET | `/api/v1/auth/me` | Retrieve the authenticated session |
+| POST | `/api/v1/organizations` | Create an organization and its bootstrap owner atomically |
+| GET | `/api/v1/organizations` | List authorized organizations with bounded cursor pagination |
+| GET | `/api/v1/organizations/{organization_id}` | Return organization details, chain projection and initialization progress |
+| POST | `/api/v1/organizations/{organization_id}/initialization-submissions` | Record an idempotent transaction attempt and enqueue reconciliation |
+
+The [typed TypeScript API client](clients/api/payout-api.ts) provides the request and response contracts used by the onboarding scripts.
+
+### Engineering decisions and reliability
+
+| Concern | Implementation |
+| --- | --- |
+| Authentication | Expiring, single-use Ed25519 wallet challenges. Row locking makes challenge consumption and session creation atomic. Only a SHA-256 digest of the bearer token is stored. [Code](backend/src/auth.rs) |
+| Authorization and data access | Draft and provisioning access belongs to the bootstrap owner. Active organization access is based on finalized membership and the current authorized wallet. Reads are deployment-scoped and paginated. [Code](backend/src/organizations.rs) |
+| Database integrity | Versioned PostgreSQL migrations enforce relational invariants. A partial unique index permits at most one owner per organization, including under concurrent writes. [Migrations](migrations/) |
+| Idempotent submissions | Recording a transaction attempt, transitioning organization and owner status, and enqueuing a job occur in one database transaction. Repeating an identical submission returns its existing result while conflicting keys are rejected. [Code](backend/src/organization_initialization.rs) |
+| Concurrent job processing | Workers claim due jobs using `FOR UPDATE SKIP LOCKED`. Claims run in short transactions. A lease and monotonically increasing attempt number fence stale workers from recording outcomes after a newer worker takes over. Retries, deferred jobs, expired leases and dead-letter states have explicit handling. [Code](backend/src/jobs.rs) |
+| External system uncertainty | The reconciliation logic uses typed Solana RPC responses to distinguish pending, confirmed, finalized, failed, expired and inconclusive outcomes. Confirmed evidence is preserved if a subsequent lookup is temporarily missing. The worker validates finalized transaction instructions, signers and expected accounts before settlement. [Processor](backend/src/reconciliation_worker.rs) · [Settlement](backend/src/reconciliation.rs) |
+| Worker operations | The standalone Tokio worker polls continuously, verifies its dependencies and cluster at startup, recovers expired leases in bounded batches, backs off on infrastructure failures, emits structured job logs and drains an in-flight job on shutdown. [Runtime](backend/src/worker_runtime.rs) |
+| Query efficiency | The organization-detail endpoint now retrieves its authorized read model in a single SQL statement instead of three database reads, preserving access rules and response shape. [Implementation and regression tests](https://github.com/bwaj95/solana-payout-platform/commit/9582a6b5f07171a3af2e7a5e796950428c670e3e) |
+
+### Implemented end-to-end backend workflow
+
+1. Authenticate a wallet by signing a server-generated challenge.
+2. Create the organization and owner records in PostgreSQL as drafts.
+3. Build and submit the initialization transaction from a TypeScript client. Save the attempt's identity before broadcasting so submission reporting can be resumed.
+4. Record the transaction signature and idempotency key through the API. The database transaction creates the reconciliation job and marks the organization as provisioning.
+5. The worker claims the job, reconciles the external transaction and validates the finalized program accounts. It atomically records the result and activates the organization and owner only after successful validation.
+6. Retrieve the organization through the authenticated API and verify the finalized projection and lifecycle status.
+
+The Devnet integration scripts are [organization onboarding](scripts/devnet-organization-onboarding.ts) and [resumable initialization](scripts/devnet-initialize-organization.ts).
+
+### Backend test coverage
+
+The backend includes unit tests, PostgreSQL integration tests, HTTP handler tests and deterministic RPC fixtures. Representative suites:
+
+| Suite | Scenarios covered |
+| --- | --- |
+| [Organization API reads](backend/tests/test_organization_reads.rs) | Authentication failures, cross-organization authorization, wallet rotation, inactive membership, cursor bounds, deployment isolation, optional chain data and latest job selection |
+| [Job queue](backend/tests/test_jobs.rs) | Concurrent claims, single ownership, retry exhaustion, lease recovery, deferred scheduling and stale-worker fencing |
+| [Reconciliation](backend/tests/test_reconciliation_settlement.rs) | Atomic state transitions, rollback, finalized success and failure, stale data, uncertain outcomes and deterministic RPC processing |
+| [TypeScript transaction builder](clients/solana/tests/initialize-organization.test.ts) | Organization-initialization transaction construction |
+
+The Anchor/LiteSVM suite below covers the on-chain program separately.
+
+## Current implementation status
+
+| Component | Status |
+| --- | --- |
+| Rust API and wallet authentication | Implemented |
+| Organization creation, authorization, pagination and detail reads | Implemented |
+| PostgreSQL-backed idempotent submissions and job queue | Implemented |
+| Finalized reconciliation processor and standalone worker | Implemented |
+| Authenticated organization onboarding and resumable initialization | Integrated with Devnet scripts |
+| Anchor public SPL payout rail | Deployed and working on Devnet |
+| Two-of-two governed payment flow | Demonstrated end-to-end |
+| Anchor integration suite | 132 passing tests documented below |
+| APIs for members, recipients, vaults, policies, payments and approvals | Planned next phase |
+| Hosted backend and web dashboard | Planned next phase |
+| MagicBlock private settlement rail | Experimental integration in progress |
 
 ## Devnet deployment
 
@@ -21,30 +108,13 @@ The devnet end-to-end script created a fresh organization, two approvers, an exe
 
 ![Successful devnet end-to-end payout](docs/devnet-e2e-success.png)
 
-## Test evidence
+## Anchor test evidence
 
 The deterministic Rust integration suite contains **132 passing tests** across 12 instruction-focused test files. It runs against LiteSVM and covers happy paths, authorization failures, cross-organization substitution, malformed policy and approval witnesses, state-transition safety, reservation accounting, wallet rotation, cancellation, pausing, execution, and vault withdrawals.
 
 The live devnet scripts separately prove that the deployed binary can be invoked and that the complete governed payout flow succeeds on the public network.
 
 ![All 132 Rust integration tests passing](docs/all-tests-passing.png)
-
-## Current implementation status
-
-| Component | Status |
-| --- | --- |
-| Anchor public SPL payout rail | Deployed and working on devnet |
-| Two-of-two governed payment flow | Demonstrated end-to-end |
-| Anchor integration suite | 132 tests passing |
-| TypeScript devnet client | Working |
-| Wallet authentication and sessions | Implemented |
-| Organization and owner provisioning | Implemented |
-| Transaction submission tracking | Implemented with idempotency protection |
-| PostgreSQL job queue | Implemented with leases, fencing, retries, deferral, recovery, and dead-lettering |
-| Finalized Solana reconciliation processor | Implemented and tested |
-| Standalone reconciliation worker runtime | Next implementation step |
-| Product APIs and web dashboard | Planned next phase |
-| MagicBlock private payout rail | Experimental integration in progress |
 
 ## Problem and solution
 
@@ -140,7 +210,7 @@ Permission is never based on a role bit alone. The supplied Member must be the c
 | `set_organization_paused`   | Admin             | Activates or clears the organization's emergency stop                  |
 | `withdraw_spl_vault_funds`  | Admin or Treasury | Withdraws only liquidity not committed to reservations                 |
 
-## Test coverage
+## Anchor test coverage
 
 | Test file                          |   Tests | Main coverage                                               |
 | ---------------------------------- | ------: | ----------------------------------------------------------- |
@@ -173,11 +243,45 @@ Permission is never based on a role bit alone. The supplied Member must be the c
 ```bash
 pnpm install
 anchor build
-cargo test --workspace
+cargo test -p solana-payout-platform
 pnpm exec tsc --noEmit
 ```
 
-The Rust tests use LiteSVM and do not require a local validator.
+The Anchor tests use LiteSVM and do not require a local validator.
+
+### Run the Rust backend
+
+Install Docker Compose and the SQLx CLI with PostgreSQL support. From the repository root, create `.env` from [the example](.env.example) if it does not already exist, and set the local database credentials and Solana RPC configuration.
+
+```bash
+docker compose --env-file .env -f infrastructure/compose.yaml up -d --wait
+sqlx migrate run --source migrations
+```
+
+The repository includes SQLx offline query metadata. Start the API and worker in separate terminals from the repository root:
+
+```bash
+SQLX_OFFLINE=true cargo run -p payout-backend --bin api
+```
+
+```bash
+SQLX_OFFLINE=true cargo run -p payout-backend --bin reconciliation_worker
+```
+
+Check that the API and database are available:
+
+```bash
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/ready
+```
+
+Run the backend tests against a migrated development PostgreSQL instance with a database role that can create the SQLx test databases. Stop any running worker using that database before exercising the queue tests.
+
+```bash
+SQLX_OFFLINE=true cargo test -p payout-backend
+```
+
+The PostgreSQL integration tests require `DATABASE_URL`. Set it to the local development database in `.env` or export it in your shell before running the tests. See [the example environment configuration](.env.example) for the expected variables.
 
 ### Run the devnet checks
 
@@ -203,15 +307,21 @@ programs/solana-payout-platform/
 └── tests/                  # 132 LiteSVM integration tests
 
 backend/
+├── src/bin/api.rs          # HTTP server entry point
+├── src/bin/reconciliation_worker.rs
 ├── src/auth.rs             # Wallet challenges, signature verification and sessions
+├── src/organizations.rs    # Organization-scoped HTTP APIs and read models
+├── src/organization_initialization.rs # Idempotent submission endpoint
 ├── src/jobs.rs             # PostgreSQL job queue, leases, fencing and recovery
 ├── src/solana_rpc.rs       # Typed Solana JSON-RPC client
 ├── src/transaction_validation.rs
 ├── src/account_validation.rs
 ├── src/reconciliation.rs   # Atomic reconciliation settlement
-├── src/reconciliation_worker.rs
-└── tests/                  # Queue, concurrency and reconciliation tests
+├── src/reconciliation_worker.rs # Reconciliation processor
+├── src/worker_runtime.rs   # Continuous polling, lease recovery and shutdown
+└── tests/                  # HTTP, PostgreSQL, concurrency and reconciliation tests
 
+clients/api/                # Typed HTTP API client
 clients/solana/             # IDL, program construction and PDA helpers
 migrations/                 # Versioned PostgreSQL schema
 infrastructure/             # Local PostgreSQL Docker Compose setup
@@ -222,16 +332,12 @@ docs/                       # Architecture diagrams and test evidence
 
 ## Current scope and next phase
 
-The current public settlement rail is deployed and proves the governed payout lifecycle independently on Solana devnet. The backend foundation now covers authenticated organization provisioning, idempotent transaction submissions, reliable PostgreSQL job processing, typed Solana RPC access, finalized transaction and account validation, and atomic reconciliation settlement.
+The authenticated organization lifecycle and standalone reconciliation worker form the backend foundation. The public settlement rail is already deployed on Devnet. The next steps are to:
 
-The next implementation phase is to:
-
-1. wire the reconciliation processor into a continuously running worker process;
-2. complete APIs for members, recipients, vaults, policies, payments, and approvals;
-3. build the wallet-connected web dashboard;
-4. deploy the API, PostgreSQL database, worker, and frontend;
-5. integrate MagicBlock Private Ephemeral Rollups as a private SPL settlement rail;
-6. reconcile private and public outcomes without exposing sensitive payout data.
+1. complete the APIs and reconciliation workflows for members, recipients, vaults, policies, payments and approvals;
+2. build the wallet-connected web dashboard;
+3. deploy the API, PostgreSQL database, worker and frontend;
+4. integrate MagicBlock Private Ephemeral Rollups as a private SPL settlement rail and reconcile outcomes without exposing sensitive payout data.
 
 The private-settlement research and its currently reproducible PER integration issue are documented in the [three-recipient privacy lab](https://github.com/bwaj95/three-recipient-privacy-lab).
 
